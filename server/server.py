@@ -1,4 +1,4 @@
-import os, json, hashlib, secrets, threading, sqlite3, mimetypes, re, socket, hmac
+import time, os, json, hashlib, secrets, threading, sqlite3, mimetypes, re, socket, hmac
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs
@@ -7,7 +7,7 @@ from tkinter import filedialog, messagebox
 BASE=Path(os.getenv('LOCALAPPDATA',str(Path.home())))/'ChoreoMediaServer'; BASE.mkdir(exist_ok=True)
 CFG=BASE/'settings.json'; config=json.loads(CFG.read_text()) if CFG.exists() else {'folders':[],'token':secrets.token_urlsafe(24)}
 def save(): CFG.write_text(json.dumps(config,indent=2))
-save(); lock=threading.Lock(); library={}; status='Ready'; scanning=threading.Lock()
+save(); pairing_lock=threading.Lock(); pairing={'code':None,'until':0,'attempts':0}; lock=threading.Lock(); library={}; status='Ready'; scanning=threading.Lock()
 EXT={'.mp3':'music','.m4a':'music','.wav':'music','.flac':'music','.aac':'music','.ogg':'music','.mp4':'video','.mkv':'video','.avi':'video','.mov':'video','.wmv':'video','.webm':'video','.pdf':'pdf'}
 def release(p):
  for part in [p.stem,*reversed(p.parent.parts)]:
@@ -44,11 +44,26 @@ def scan():
  finally:scanning.release()
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*a):pass
+ def do_POST(self):
+  if self.path!='/api/pair':self.send_error(404);return
+  try:
+   n=int(self.headers.get('Content-Length','0'))
+   if not 0<n<=256:raise ValueError()
+   code=json.loads(self.rfile.read(n))['code']
+   if not isinstance(code,str):raise ValueError()
+  except Exception:self.send_error(400);return
+  with pairing_lock:
+   if time.monotonic()>pairing['until'] or pairing['attempts']>=5 or not pairing['code']:
+    self.send_error(403);return
+   pairing['attempts']+=1
+   if not hmac.compare_digest(code.encode(),pairing['code'].encode()):self.send_error(401);return
+   pairing['code']=None
+  b=json.dumps({'token':config['token']}).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
  def do_HEAD(self):self.serve(False)
  def do_GET(self):self.serve(True)
  def serve(self,body):
   u=urlsplit(self.path); token=self.headers.get('Authorization','').removeprefix('Bearer ')
-  if not hmac.compare_digest(token,config['token']):self.send_error(401);return
+  if not hmac.compare_digest(token.encode(),config['token'].encode()):self.send_error(401);return
   if u.path in ('/api/status','/api/library'):
    with lock: data={'status':status,'items':len(library)} if u.path.endswith('status') else [{k:v for k,v in x.items() if k!='paths'} for x in sorted(library.values(),key=lambda x:(x['release'],x['kind'],x['name']))]
    b=json.dumps(data).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(b)));self.end_headers()
@@ -82,13 +97,17 @@ class Handler(BaseHTTPRequestHandler):
     except (BrokenPipeError,ConnectionResetError):pass
 
 def main():
- root=tk.Tk();root.title('Choreo Media Server 1.0');root.geometry('720x440')
+ root=tk.Tk();root.title('Choreo Media Server 1.1');root.geometry('720x550')
  tk.Label(root,text='Choreo Media Server',font=('Segoe UI',22,'bold')).pack(pady=12)
  try:
   with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:s.connect(('192.0.2.1',80));ip=s.getsockname()[0]
  except OSError:ip='127.0.0.1'
  for label,value in [('Server address',f'http://{ip}:8765'),('Pairing token',config['token'])]:
   tk.Label(root,text=label).pack();e=tk.Entry(root,width=65);e.insert(0,value);e.config(state='readonly');e.pack()
+ pair_label=tk.Label(root,text='Generate a six-digit code to pair your phone',font=('Segoe UI',14));pair_label.pack(pady=5)
+ def new_code():
+  with pairing_lock:pairing.update(code=f'{secrets.randbelow(1000000):06d}',until=time.monotonic()+120,attempts=0)
+ tk.Button(root,text='Pair Android device (2 minute code)',command=new_code).pack()
  box=tk.Listbox(root,width=90,height=8);box.pack(pady=10)
  def refresh():
   box.delete(0,'end')
@@ -103,7 +122,13 @@ def main():
  row=tk.Frame(root);row.pack()
  for title,cmd in [('Add folder',add),('Remove folder',remove),('Scan now',run)]:tk.Button(row,text=title,command=cmd).pack(side='left',padx=5)
  label=tk.Label(root,text='');label.pack(pady=10)
- def tick():label.config(text=status);root.after(1000,tick)
+ def tick():
+  label.config(text=status)
+  with pairing_lock:
+   remaining=max(0,int(pairing['until']-time.monotonic()))
+   code=pairing['code']; attempts=pairing['attempts']
+  pair_label.config(text=f'Pairing code: {code}  ({remaining}s left)' if code and remaining and attempts<5 else 'Generate a new code to pair a device')
+  root.after(500,tick)
  def periodic():run();root.after(60000,periodic)
  try:server=ThreadingHTTPServer(('0.0.0.0',8765),Handler)
  except OSError as e:messagebox.showerror('Server failed',str(e));return
